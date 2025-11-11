@@ -21,6 +21,9 @@ from flask_httpauth import HTTPTokenAuth
 import secrets
 import os
 
+from ultralytics import YOLO
+import cv2
+
 # Configuration
 DEFAULT_FPS = 15
 FRAME_WIDTH = None  # set to int (e.g., 640) to resize
@@ -28,6 +31,7 @@ FRAME_HEIGHT = None  # set to int (e.g., 480)
 
 app = Flask(__name__)
 auth = HTTPTokenAuth(scheme='Bearer')
+model = YOLO('yolo11n.pt')
 
 # In-memory token store (for demo). In production, use DB or environment var.
 TOKENS = set()
@@ -147,6 +151,23 @@ def mjpeg_generator(cam: CameraStreamer):
         # small sleep to control bandwidth
         time.sleep(0.001)
 
+def generate_frame(cap :CameraStreamer):
+    while True:
+        frame = cap.get_frame()
+        if frame is None:
+            # send a small placeholder image (1x1) or sleep
+            time.sleep(0.05)
+            continue
+
+        # 🧠 Run YOLO inference
+        results = model(frame, verbose=False)
+
+        # 🟦 Draw bounding boxes on frame
+        annotated_frame = results[0].plot()
+
+        # 🟢 Encode to JPEG for streaming
+        _, jpeg = cv2.imencode(".jpg", annotated_frame)
+        yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpeg.tobytes() + b"\r\n")
 
 @app.route('/')
 def index():
@@ -180,7 +201,8 @@ def stream():
     # TOKENS.discard(token)
 
     # stream as multipart MJPEG
-    return Response(mjpeg_generator(cam), mimetype='multipart/x-mixed-replace; boundary=frame')
+    # return Response(mjpeg_generator(cam), mimetype='multipart/x-mixed-replace; boundary=frame')
+    return Response(generate_frame(cam), mimetype='multipart/x-mixed-replace; boundary=frame')
 
 
 @app.route('/health')
