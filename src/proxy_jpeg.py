@@ -1,17 +1,3 @@
-# """
-# proxy_mjpeg.py
-
-# Simple MJPEG streaming proxy with token-based protection.
-# Usage:
-#     python proxy_mjpeg.py --source 0            # use local webcam
-#     python proxy_mjpeg.py --source rtsp://...   # use RTSP camera
-
-# Open in browser (local):
-#     http://127.0.0.1:5000/stream?token=<TOKEN>
-
-# You can expose 127.0.0.1:5000 via ngrok (http) to view remotely.
-# """
-
 import argparse
 import cv2
 import threading
@@ -24,6 +10,16 @@ import os
 from ultralytics import YOLO
 import cv2
 
+# email services
+import smtplib
+from email.message import EmailMessage
+
+
+
+# Where to store saved images/clips
+ALERT_DIR = "alerts"
+os.makedirs(ALERT_DIR, exist_ok=True)
+
 # Configuration
 DEFAULT_FPS = 15
 FRAME_WIDTH = None  # set to int (e.g., 640) to resize
@@ -32,6 +28,9 @@ FRAME_HEIGHT = None  # set to int (e.g., 480)
 app = Flask(__name__)
 auth = HTTPTokenAuth(scheme='Bearer')
 model = YOLO('yolo11n.pt')
+last_seen = {}  # class_name -> timestamp
+COOLDOWN_SECONDS = 60
+MIN_CONFIDENCE = 0.4
 
 # In-memory token store (for demo). In production, use DB or environment var.
 TOKENS = set()
@@ -151,30 +150,81 @@ def mjpeg_generator(cam: CameraStreamer):
         # small sleep to control bandwidth
         time.sleep(0.001)
 
+# detect object by YOLO
 def generate_frame(cap :CameraStreamer):
     while True:
         frame = cap.get_frame()
         if frame is None:
-            # send a small placeholder image (1x1) or sleep
             time.sleep(0.05)
             continue
 
-        # 🧠 Run YOLO inference
         results = model(frame, verbose=False)
+        r = results[0]
+        annotated_frame = r.plot()
 
-        # 🟦 Draw bounding boxes on frame
-        annotated_frame = results[0].plot()
+        detected_classes = []
+        for box in r.boxes:
+            conf = float(box.conf[0]) if hasattr(box.conf, "__len__") else float(box.conf)
+            cls_id = int(box.cls[0]) if hasattr(box.cls, "__len__") else int(box.cls)
+            if conf < MIN_CONFIDENCE:
+                continue
+            label = model.model.names[cls_id]
+            detected_classes.append(label)
 
-        # 🟢 Encode to JPEG for streaming
+        now = time.time()
+        for label in detected_classes:
+            last = last_seen.get(label, 0)
+            if now - last >= COOLDOWN_SECONDS:
+                last_seen[label] = now
+                print(f"[ALERT] New object detected: {label}")
+
+                # Save snapshot
+                ts = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+                img_name = f"{label}_{ts}.jpg"
+                img_path = os.path.join(ALERT_DIR, img_name)
+                cv2.imwrite(img_path, annotated_frame)
+
+                # Prepare image bytes for email
+                _, jpg = cv2.imencode(".jpg", annotated_frame)
+                img_bytes = jpg.tobytes()
+
+                subject = f"Object detected: {label}"
+                body = f"A new object '{label}' detected at {ts}."
+                threading.Thread(
+                    target=send_email_with_attachment,
+                    args=(subject, body, img_bytes, img_name),
+                    daemon=True
+                ).start()
+
+        # Stream annotated frame
         _, jpeg = cv2.imencode(".jpg", annotated_frame)
         yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpeg.tobytes() + b"\r\n")
 
+def send_email_with_attachment(subject, body, img_bytes, img_filename="snapshot.jpg"):
+    msg = EmailMessage()
+    msg["From"] = EMAIL_FROM
+    msg["To"] = EMAIL_TO
+    msg["Subject"] = subject
+    msg.set_content(body)
+    msg.add_attachment(img_bytes, maintype="image", subtype="jpeg", filename=img_filename)
+
+    try:
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20) as smtp:
+            smtp.starttls()
+            smtp.login(SMTP_USERNAME, SMTP_PASSWORD)
+            smtp.send_message(msg)
+        print(f"[EMAIL] Alert sent: {subject}")
+    except Exception as e:
+        print("[EMAIL] Failed to send:", e)
+
 @app.route('/')
 def index():
-    return """
+    url = "/token"
+    return f"""
     <h3>Simple MJPEG Proxy</h3>
     <p>Stream path: <code>/stream?token=YOUR_TOKEN</code></p>
     <p>Obtain a token at <code>/token</code> (one-time demo)</p>
+    <a href="{url}">Remote</a>
     """
 
 @app.route('/token', methods=['POST', 'GET'])
